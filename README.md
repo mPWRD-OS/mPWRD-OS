@@ -58,6 +58,22 @@ See Also: [mPWRD-OS Provisioning](https://github.com/mPWRD-OS/mPWRD-OS/wiki/Prov
 2. SSH into the device (or connect with Serial), login with default credentials. You will be prompted to change this upon first login.
 3. Run `mpwrd-menu` to setup Meshtastic, change settings, and more!
 
+### Unattended setup
+
+On boards whose card has a partition a computer can open (Raspberry Pi, x86), a file can stand in for the first login. It sets the account, SSH keys, hostname, time zone, locale and Wi-Fi.
+
+1. After flashing, open the card's boot partition (`RPICFG` on a Raspberry Pi).
+2. Copy `mpwrd-setup.example.txt` to `mpwrd-setup.txt` and fill in the settings you want.
+3. Boot. The file is applied before anyone can log in, then deleted. `mpwrd-setup-result.txt` says what was done, or what to fix.
+
+Creating an account turns off root's password unless the file sets one.
+
+For a stack of devices, put the file in the image once and flash every card from it. `hostname=mesh-{id}` gives each device its own name, from its MAC address.
+```sh
+tools/add-setup-file.sh mPWRD-OS.img mpwrd-setup.txt
+```
+The image then holds your passwords, so don't share it. Prefer `user_password_hash` over `user_password`.
+
 ## Using this repo
 
 1. Checkout `armbian/build` and enter the dir
