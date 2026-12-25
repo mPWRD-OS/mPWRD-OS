@@ -1,0 +1,17 @@
+[Unit]
+Description=Apply mpwrd-setup.txt from the boot partition
+ConditionPathExists=|/boot/firmware/mpwrd-setup.txt
+ConditionPathExists=|/boot/efi/mpwrd-setup.txt
+ConditionPathExists=|/boot/mpwrd-setup.txt
+# Ahead of every login, the network, and Armbian's first run, which renames a Pi still called rpi4b.
+Wants=network-pre.target
+After=mpwrd-fixed-eth-mac.service
+Before=network-pre.target systemd-user-sessions.service ssh.service armbian-firstrun.service armbian-web-config.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/mpwrd/mpwrd-setup
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target

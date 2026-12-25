@@ -1,0 +1,353 @@
+#!/usr/bin/python3
+"""Apply mpwrd-setup.txt: accounts, SSH keys, hostname, time zone, locale and Wi-Fi.
+
+Usage: mpwrd-setup [setup file]
+
+Without an argument it takes the first mpwrd-setup.txt found on a boot partition.
+Values are read as plain text and never pass through a shell. Nothing is applied
+unless the whole file is valid. The file is removed once applied, since it can hold
+passwords, and the outcome is written beside it in mpwrd-setup-result.txt.
+"""
+
+import glob
+import os
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import uuid
+
+BOOT_DIRS = ("/boot/firmware", "/boot/efi", "/boot")
+FIRST_LOGIN_MARKER = "/root/.not_logged_in_yet"
+ZONEINFO = "/usr/share/zoneinfo"
+GROUPS = (
+    "sudo netdev audio video disk tty users games dialout plugdev input bluetooth "
+    "systemd-journal render docker spi gpio i2c"
+).split()
+KEYS = {
+    "hostname", "timezone", "locale",
+    "user", "user_fullname", "user_password", "user_password_hash",
+    "root_password", "root_password_hash",
+    "ssh_key", "ssh_password_login",
+    "wifi_ssid", "wifi_password", "wifi_country",
+}
+HASH = re.compile(
+    r"\$g?y\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+\$[./A-Za-z0-9]{43}"
+    r"|\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}"
+    r"|\$5\$(?:rounds=\d+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{43}"
+    r"|\$6\$(?:rounds=\d+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}"
+)
+SSH_KEY = re.compile(r"(?:ssh-|ecdsa-|sk-)[a-z0-9@.-]+ [A-Za-z0-9+/]+=*(?: .*)?")
+
+
+def parse(text):
+    """Return ({key: value}, [ssh keys], [errors]). Errors never quote a value."""
+    values, ssh_keys, errors = {}, [], []
+    for number, line in enumerate(text.lstrip("\ufeff").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, equals, value = line.partition("=")
+        key, value = key.strip().lower(), value.strip()
+        if not equals:
+            errors.append(f"line {number}: expected name=value")
+        elif key not in KEYS:
+            errors.append(f"line {number}: unknown setting")
+        elif any(ord(c) < 32 or ord(c) == 127 for c in value):
+            errors.append(f"line {number}: {key} contains a control character")
+        elif not value:
+            continue
+        elif key == "ssh_key":
+            ssh_keys.append(value)
+        elif key in values:
+            errors.append(f"line {number}: {key} is set twice")
+        else:
+            values[key] = value
+    return values, ssh_keys, errors
+
+
+def validate(v, ssh_keys):
+    errors = []
+
+    def need(ok, message):
+        if not ok:
+            errors.append(message)
+
+    if "hostname" in v:
+        need(re.fullmatch(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)", v["hostname"].replace("{id}", "0000")),
+             "hostname: use letters, digits and hyphens, 63 at most")
+    if "timezone" in v:
+        need(re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", v["timezone"])
+             and os.path.isfile(f"{ZONEINFO}/{v['timezone']}"),
+             "timezone: not a known zone, use a name such as America/Chicago")
+    if "locale" in v:
+        need(f"{v['locale']} UTF-8" in supported_locales(), "locale: not a known UTF-8 locale, use a name such as en_US.UTF-8")
+    for who in ("user", "root"):
+        need(not (f"{who}_password" in v and f"{who}_password_hash" in v),
+             f"{who}_password and {who}_password_hash: set only one")
+        if f"{who}_password_hash" in v:
+            need(HASH.fullmatch(v[f"{who}_password_hash"]),
+                 f"{who}_password_hash: not a password hash, make one with: openssl passwd -6")
+    if "user" in v:
+        if re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", v["user"]):
+            try:
+                need(1000 <= pwd.getpwnam(v["user"]).pw_uid < 60000, "user: that name belongs to a system account")
+            except KeyError:
+                pass
+        else:
+            errors.append("user: use lowercase letters, digits, hyphens and underscores")
+        need("user_password" in v or "user_password_hash" in v, "user: needs user_password or user_password_hash")
+    else:
+        for key in ("user_password", "user_password_hash", "user_fullname"):
+            need(key not in v, f"{key}: needs user")
+        need(not ssh_keys, "ssh_key: needs user")
+    need(not re.search(r"[:,=]", v.get("user_fullname", "")), "user_fullname: must not contain : , or =")
+    for key in ssh_keys:
+        need(SSH_KEY.fullmatch(key), "ssh_key: not a public key, paste one line from a .pub file")
+    login = v.get("ssh_password_login", "yes")
+    need(login in ("yes", "no"), "ssh_password_login: use yes or no")
+    need(login != "no" or ssh_keys, "ssh_password_login=no: needs an ssh_key")
+    if "wifi_ssid" in v:
+        need(len(v["wifi_ssid"].encode()) <= 32, "wifi_ssid: 32 bytes at most")
+    else:
+        need("wifi_password" not in v, "wifi_password: needs wifi_ssid")
+    if "wifi_password" in v:
+        need(re.fullmatch(r"[ -~]{8,63}|[0-9A-Fa-f]{64}", v["wifi_password"]),
+             "wifi_password: use 8 to 63 plain characters")
+    if "wifi_country" in v:
+        need(re.fullmatch(r"[A-Z]{2}", v["wifi_country"]), "wifi_country: use a two-letter code such as US")
+    return errors
+
+
+def supported_locales():
+    try:
+        with open("/usr/share/i18n/SUPPORTED") as f:
+            return set(f.read().splitlines())
+    except FileNotFoundError:
+        return set()
+
+
+def run(*command, stdin=None):
+    subprocess.run(command, input=stdin, text=True, check=True, stdout=subprocess.DEVNULL)
+
+
+def write(path, text, mode=0o644):
+    """Replace a file in one step, so a power cut leaves the old one or the new one."""
+    path = os.path.realpath(path)  # /etc/default/locale is a link to /etc/locale.conf
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".mpwrd-tmp"
+    if os.path.lexists(temporary):
+        os.unlink(temporary)
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as f:
+        os.fchmod(f.fileno(), mode)
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary, path)
+
+
+def device_id():
+    """The last four digits of a MAC address, factory-set and wired if there is one, else of the machine id."""
+    def macs():
+        found = []
+        for path in sorted(glob.glob("/sys/class/net/*/address")):
+            nic = os.path.dirname(path)
+            if os.path.exists(f"{nic}/device"):
+                with open(path) as f:
+                    mac = f.read().strip().replace(":", "")
+                if not re.fullmatch(r"(?!0{12})[0-9a-f]{12}", mac):
+                    continue  # CAN and some modems have no MAC address
+                local = bool(int(mac[:2], 16) & 2)
+                found.append((local, os.path.exists(f"{nic}/wireless"), path, mac))
+        return sorted(found)
+
+    addresses = macs()
+    if not addresses:
+        subprocess.run(["udevadm", "settle", "--timeout=10"], check=False)
+        addresses = macs()
+    if addresses:
+        return addresses[0][-1][-4:]
+    with open("/etc/machine-id") as f:
+        return f.read().strip()[-4:]
+
+
+def set_hostname(name):
+    name = name.replace("{id}", device_id())
+    write("/etc/hostname", name + "\n")
+    with open("/etc/hosts") as f:
+        hosts = [line for line in f.read().splitlines() if line.split()[:1] != ["127.0.1.1"]]
+    write("/etc/hosts", "\n".join([*hosts, f"127.0.1.1   {name}"]) + "\n")
+    socket.sethostname(name)
+    return name
+
+
+def set_password(user, v, prefix):
+    if f"{prefix}_password_hash" in v:
+        run("chpasswd", "-e", stdin=f"{user}:{v[f'{prefix}_password_hash']}\n")
+    else:
+        run("chpasswd", stdin=f"{user}:{v[f'{prefix}_password']}\n")
+
+
+def set_user(v, ssh_keys):
+    user = v["user"]
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        run("useradd", "--create-home", "--shell", "/bin/bash", "--user-group", user)
+    if "user_fullname" in v:
+        run("usermod", "--comment", v["user_fullname"], user)
+    with open("/etc/group") as f:
+        present = {line.split(":")[0] for line in f}
+    run("usermod", "--append", "--groups", ",".join(g for g in GROUPS if g in present), user)
+    set_password(user, v, "user")
+    if ssh_keys:
+        # As the user, so a link planted in an existing home cannot redirect a root write.
+        run("runuser", "-u", user, "--", "sh", "-c",
+            'umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && while IFS= read -r key; do '
+            'grep -qxF -e "$key" ~/.ssh/authorized_keys || printf "%s\\n" "$key" >> ~/.ssh/authorized_keys; done',
+            stdin="".join(key + "\n" for key in ssh_keys))
+
+
+def set_locale(locale):
+    language = locale.split(".")[0].lower()
+    have = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.lower().split()
+    if f"{language}.utf8" not in have:
+        with open("/etc/locale.gen") as f:
+            lines = f.read().splitlines()
+        write("/etc/locale.gen", "\n".join([*lines, f"{locale} UTF-8"]) + "\n")
+        run("locale-gen")
+    write("/etc/default/locale", f"LANG={locale}\n")
+
+
+def set_timezone(zone):
+    link = "/etc/localtime.mpwrd-tmp"
+    if os.path.lexists(link):
+        os.unlink(link)
+    os.symlink(f"{ZONEINFO}/{zone}", link)
+    os.replace(link, "/etc/localtime")
+    write("/etc/timezone", zone + "\n")
+
+
+def set_wifi(v):
+    if "wifi_country" in v:
+        write("/etc/modprobe.d/mpwrd-setup-regdom.conf", f"options cfg80211 ieee80211_regdom={v['wifi_country']}\n")
+        if shutil.which("iw"):
+            subprocess.run(["iw", "reg", "set", v["wifi_country"]], check=False)
+    if "wifi_ssid" not in v:
+        return
+    # The SSID goes in as bytes and the password with \ escaped, the keyfile format's own rules.
+    ssid = "".join(f"{byte};" for byte in v["wifi_ssid"].encode())
+    security = ""
+    if "wifi_password" in v:
+        password = v["wifi_password"].replace("\\", "\\\\")
+        security = f"[wifi-security]\nkey-mgmt=wpa-psk\npsk={password}\n\n"
+    write("/etc/NetworkManager/system-connections/mpwrd-setup-wifi.nmconnection",
+          f"[connection]\nid=mpwrd-setup-wifi\nuuid={uuid.uuid4()}\ntype=wifi\n\n"
+          f"[wifi]\nmode=infrastructure\nssid={ssid}\n\n{security}"
+          "[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n", 0o600)
+
+
+def finish_first_login():
+    """Armbian's own first login turns off console auto-login and asks for passwords; both are settled here."""
+    for path in glob.glob("/etc/systemd/system/*getty@*.service.d/override.conf"):
+        with open(path) as f:
+            if "--autologin" not in f.read():
+                continue
+        os.unlink(path)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    for path in glob.glob("/etc/update-motd.d/[0-9]*"):
+        os.chmod(path, 0o755)
+    if os.path.exists(FIRST_LOGIN_MARKER):
+        os.unlink(FIRST_LOGIN_MARKER)
+
+
+def apply(v, ssh_keys):
+    done = []
+    if "hostname" in v:
+        done.append(f"hostname: {set_hostname(v['hostname'])}")
+    if "timezone" in v:
+        set_timezone(v["timezone"])
+        done.append("time zone")
+    if "wifi_ssid" in v or "wifi_country" in v:
+        set_wifi(v)
+        done.append("Wi-Fi")
+    if "user" in v:
+        set_user(v, ssh_keys)
+        done.append(f"user: {v['user']}")
+    if "ssh_password_login" in v:
+        write("/etc/ssh/sshd_config.d/10-mpwrd-setup.conf", f"PasswordAuthentication {v['ssh_password_login']}\n")
+        done.append("SSH password login")
+    if "root_password" in v or "root_password_hash" in v:
+        set_password("root", v, "root")
+        done.append("root password")
+    elif "user" in v and os.path.exists(FIRST_LOGIN_MARKER):
+        run("passwd", "--lock", "root")
+        done.append("root password login turned off, use sudo")
+    if "user" in v or "root_password" in v or "root_password_hash" in v:
+        finish_first_login()
+    if "locale" in v:  # last, as locale-gen is the step a small board can run out of memory on
+        set_locale(v["locale"])
+        done.append("locale")
+    os.sync()
+    return done
+
+
+def erase(path):
+    with open(path, "r+b") as f:
+        f.write(b"\0" * os.path.getsize(path))
+        f.flush()
+        os.fsync(f.fileno())
+    os.unlink(path)
+
+
+def main():
+    candidates = sys.argv[1:] or [f"{d}/mpwrd-setup.txt" for d in BOOT_DIRS]
+    path = next((p for p in candidates if os.path.isfile(p)), None)
+    if path is None:
+        sys.exit("mpwrd-setup: no setup file")
+    result = os.path.join(os.path.dirname(os.path.abspath(path)), "mpwrd-setup-result.txt")
+
+    def report(lines):
+        print("\n".join(lines), flush=True)
+        try:
+            # Not write(): a FAT partition refuses its chmod.
+            with open(result, "w") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError as error:
+            print(f"cannot write {result}: {error.strerror}", file=sys.stderr)
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            v, ssh_keys, errors = parse(f.read())
+    except UnicodeDecodeError:
+        v, ssh_keys, errors = {}, [], ["the file is not plain UTF-8 text"]
+    errors += validate(v, ssh_keys)
+    if not errors and not v:
+        errors.append("the file has no settings")
+    if errors:
+        report(["Nothing was changed. Fix these in mpwrd-setup.txt and boot again:", *errors])
+        return 1
+    try:
+        done = apply(v, ssh_keys)
+    except Exception as error:
+        # Never the arguments or input of a command, or an unexpected message: they can hold a password.
+        if isinstance(error, subprocess.CalledProcessError):
+            reason = f"{error.cmd[0]} failed"
+        else:
+            reason = str(error) if isinstance(error, OSError) else type(error).__name__
+        report(["Setup stopped partway and will run again at the next boot:", reason])
+        return 1
+    try:
+        erase(path)
+    except OSError as error:
+        report(["Setup finished, but the setup file could not be deleted. Delete it, it may hold passwords:",
+                str(error), *done])
+        return 1
+    report(["Setup finished:", *done])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

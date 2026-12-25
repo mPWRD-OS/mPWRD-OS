@@ -1,0 +1,31 @@
+# mPWRD-OS setup file
+#
+# Fill in what you want, save this as mpwrd-setup.txt on this partition, then boot.
+# The device applies it before anyone can log in, then deletes it. If something is
+# wrong it changes nothing and says why in mpwrd-setup-result.txt.
+#
+# Values run to the end of the line, without spaces at either end. Do not add quotes.
+
+# {id} becomes the last four digits of the MAC address, so one file suits many devices.
+#hostname=mesh-{id}
+#timezone=America/Chicago
+#locale=en_US.UTF-8
+
+# Your account, with sudo. Unless you also set a root password, root's is turned off.
+# Make a hash with: openssl passwd -6
+#user=
+#user_fullname=
+#user_password_hash=
+# Or the password itself:
+#user_password=
+#root_password_hash=
+#root_password=
+
+# One line from a .pub file. Repeat the setting for more keys.
+#ssh_key=
+# "no" allows only the keys above over SSH.
+#ssh_password_login=yes
+
+#wifi_ssid=
+#wifi_password=
+#wifi_country=US
